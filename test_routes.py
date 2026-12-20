@@ -1,0 +1,126 @@
+"""End-to-end conversions with generated 3MFs and no native slicer."""
+
+import io
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import plates
+from test_plates import fixture
+
+
+def project_with_slots(slots):
+    """Assign the six test objects to the requested project slots."""
+    source, _ = fixture(3)
+    out = io.BytesIO()
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(out, 'w') as target:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == plates.MODELS:
+                models = plates.xml(original, name)
+                for obj, slot in zip(models.findall('object'), slots):
+                    plates.meta_set(obj, 'extruder', slot)
+                plates.meta_set(models.find('object'), 'enable_support', 1)
+                plates.meta_set(models.find('plate'), 'plater_name', 'First')
+                data = plates.tree(models)
+            target.writestr(name, data)
+    out.seek(0)
+    return out
+
+
+class RouteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # App startup normally cleans up old files. Leave existing uploads alone.
+        with patch('os.listdir', return_value=[]), patch('threading.Timer'):
+            import app
+        cls.server = app
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        for override in (
+            patch.object(self.server, 'UPLOAD_FOLDER', folder.name),
+            patch.object(self.server, '_session_names', {}),
+            patch.dict(os.environ, {'BL2U1_ORCA': ''}),
+        ):
+            override.start()
+            self.addCleanup(override.stop)
+        self.client = self.server.app.test_client()
+
+    def analyze(self, data):
+        data.seek(0)
+        return self.client.post('/analyze', data={'file': (data, 'my project.3mf')})
+
+    def request_for(self, slots):
+        response = self.analyze(project_with_slots(slots))
+        self.assertEqual(response.status_code, 200, response.get_json())
+        info = response.get_json()
+        self.assertEqual(info['plates'][0]['name'], 'First')
+        colors = {f['id']: f for f in info['filaments']}
+        colors['1']['type'] = 'ABS'
+        return {'session_id': info['session_id'], 'colors': colors}
+
+    def download(self, request, ext):
+        response = self.client.post('/convert', json=request)
+        info = response.get_json()
+        self.assertEqual(response.status_code, 200, info)
+        self.assertEqual(info['download_name'], f'my_project-U1.{ext}')
+        with self.client.get(info['download_url']) as download:
+            self.assertIn(info['download_name'], download.headers['Content-Disposition'])
+            return zipfile.ZipFile(io.BytesIO(download.data))
+
+    def test_split_maps_shared_slots_and_preserves_local_support_override(self):
+        request = self.request_for([1, 2, 3, 1, 4, 5])
+        request['mode'] = 'separate'
+        with self.download(request, 'zip') as bundle:
+            self.assertIn(b'Bambu 5 -> U1 3', bundle.read('Filament-map.txt'))
+            with zipfile.ZipFile(io.BytesIO(bundle.read('Plate-01-First.3mf'))) as first:
+                cfg = plates.settings(first)
+                self.assertEqual(cfg['enable_support'], '0')
+                obj = plates.xml(first, plates.MODELS).find('object')
+                self.assertEqual(plates.metas(obj)['enable_support'], '1')
+                profiles = self.server.PROFILE_SETTINGS
+                abs_index = profiles['filament_type'].index('ABS')
+                for key in ('overhang_fan_speed', 'slow_down_layer_time', 'required_nozzle_HRC'):
+                    self.assertEqual(cfg[key][0], profiles[key][abs_index])
+
+    def test_combined_without_orca_for_contiguous_slots(self):
+        request = self.request_for([1, 2, 3, 1, 1, 2])
+        with self.download(request, '3mf') as output:
+            fs, plan = plates.inspect(output)
+            self.assertEqual(len(fs), 6)
+            self.assertEqual([p['used'] for p in plan], [[1, 2, 3], [1, 2]])
+            self.assertEqual(plan[0]['name'], 'First')
+
+    def test_unverifiable_layout_offers_zip_without_publishing_a_partial_file(self):
+        request = self.request_for([1, 2, 3, 1, 4, 5])
+        response = self.client.post('/convert', json=request)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('ZIP', response.get_json()['error'])
+        self.assertEqual(
+            [p.name for p in self.folder.iterdir()], [request['session_id'] + '_input.3mf']
+        )
+
+    def test_refuse_dropped_slots_and_invalid_modes(self):
+        request = self.request_for([1, 2, 3, 1, 4, 5])
+        self.assertEqual(
+            self.client.post('/convert', json={**request, 'mode': 'other'}).status_code, 400
+        )
+        del request['colors']['5']
+        self.assertEqual(self.client.post('/convert', json=request).status_code, 400)
+
+    def test_validate_archive_before_reading_palette(self):
+        for name in ('../invalid', plates.PROJECT):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as z:
+                z.writestr(name, '[]')
+            response = self.analyze(data)
+            self.assertEqual(response.status_code, 400)
+            if name.startswith('..'):
+                self.assertIn('archive paths', response.get_json()['error'])
+        self.assertFalse(list(self.folder.iterdir()))
