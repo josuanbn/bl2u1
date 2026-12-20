@@ -33,9 +33,9 @@
                 </div>
                 <ul class="text-slate-300 text-sm space-y-2">
                     <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Converts Bambu Lab .3mf projects to Snapmaker U1</li>
-                    <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Applies the 0.20mm Standard print profile</li>
+                    <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Uses the U1 print profile and keeps supported layer changes</li>
                     <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Remaps colors and filament types to U1 compatible profiles</li>
-                    <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Enables Tree Supports (auto) if the original model has supports enabled</li>
+                    <li><i class="fa-solid fa-check text-green-400 mr-2"></i>Applies U1 tree support settings when supports are enabled</li>
                 </ul>
                 <p class="text-slate-500 text-xs mt-4">Note: The converted file should be opened in Snapmaker Orca for final slicing.</p>
             </div>
@@ -69,7 +69,7 @@
         <div id="step2" class="hidden mt-6">
             <h3 class="text-xl font-semibold mb-4 border-b border-slate-600 pb-2">U1 Filament Configuration</h3>
 
-            <!-- Warning for >4 filaments -->
+            <!-- Plan status for this project -->
             <div id="selection-warning" class="hidden mb-4 bg-amber-900/50 border border-amber-600 text-amber-200 px-4 py-3 rounded-lg text-sm">
                 <i class="fa-solid fa-circle-exclamation mr-2 text-amber-400"></i>
                 <span id="selection-warning-text"></span>
@@ -77,10 +77,14 @@
 
             <p class="text-sm text-slate-400 mb-4">
                 <span id="filament-hint">Review and adjust filament settings for the U1, then convert.</span>
-                <span id="selection-counter" class="hidden ml-2 font-semibold text-cyan-400"></span>
             </p>
 
+            <ul id="plate-plan" class="text-sm text-slate-300 mb-5 space-y-1"></ul>
             <div id="filament-list" class="space-y-4"></div>
+            <label id="separate-option" class="hidden mt-5 text-sm text-slate-300">
+                <input type="checkbox" id="separate-plates" class="mr-2">
+                Export separate plates as a ZIP
+            </label>
 
             <div class="flex gap-3 mt-6">
                 <button id="btn-convert"
@@ -124,7 +128,7 @@
         const MAX_FILAMENTS = 4;
 
         let currentSessionId = '';
-        let needsSelection   = false;
+        let plateBlocked = false;
         let isConverting     = false;
 
         const dropZone     = document.getElementById('drop-zone');
@@ -162,14 +166,15 @@
         // ----------------------------------------------------------------
         function setConverting(active) {
             isConverting = active;
-            btnConvert.disabled = active;
+            btnConvert.disabled = active || plateBlocked;
+            document.getElementById('btn-new').disabled = active;
+            document.getElementById('separate-plates').disabled = active;
             if (active) {
                 convertIcon.className   = 'fa-solid fa-circle-notch fa-spin';
                 convertLabel.textContent = 'Converting\u2026';
             } else {
                 convertIcon.className   = 'fa-solid fa-bolt';
                 convertLabel.textContent = 'Convert and Download';
-                if (needsSelection) updateSelectionState();
             }
         }
 
@@ -232,7 +237,7 @@
                     currentSessionId = data.session_id;
 
                     if (availableFilamentTypes.length === 0) await filamentTypesPromise;
-                    renderFilaments(data.filaments);
+                    renderFilaments(data.filaments, data.plates, data);
 
                     document.getElementById('loading').classList.add('hidden');
                     document.getElementById('step1').classList.add('hidden');
@@ -280,46 +285,48 @@
             return availableFilamentTypes[0]?.type || 'PLA';
         }
 
-        // ----------------------------------------------------------------
-        // Selection logic (only active when >4 filaments)
-        // ----------------------------------------------------------------
-        function updateSelectionState() {
-            if (!needsSelection) return;
-            const checked = document.querySelectorAll('.filament-check:checked').length;
-            const counter = document.getElementById('selection-counter');
-            counter.textContent = `${checked}/${MAX_FILAMENTS} selected`;
-
-            const tooMany = checked > MAX_FILAMENTS;
-            counter.classList.toggle('text-cyan-400', !tooMany);
-            counter.classList.toggle('text-red-400',  tooMany);
-            btnConvert.disabled = checked === 0 || tooMany || isConverting;
-        }
-
-        // ----------------------------------------------------------------
-        // Render filament rows
-        // ----------------------------------------------------------------
-        function renderFilaments(filaments) {
+        function renderFilaments(filaments, plates, info = {}) {
             const container = document.getElementById('filament-list');
-            container.innerHTML = '';
-            needsSelection = filaments.length > MAX_FILAMENTS;
-
+            container.replaceChildren();
+            const list = document.getElementById('plate-plan');
+            list.replaceChildren();
             const warning = document.getElementById('selection-warning');
-            const counter = document.getElementById('selection-counter');
-            const hint    = document.getElementById('filament-hint');
-
-            if (needsSelection) {
-                document.getElementById('selection-warning-text').textContent =
-                    `This file has ${filaments.length} filaments. Select up to ${MAX_FILAMENTS} for the U1.`;
-                warning.classList.remove('hidden');
-                counter.classList.remove('hidden');
-                hint.textContent = 'Check the filaments you want to keep, then configure their U1 mapping.';
-                btnConvert.disabled = true;
-            } else {
-                warning.classList.add('hidden');
-                counter.classList.add('hidden');
-                hint.textContent = 'Review and adjust filament settings for the U1, then convert.';
-                btnConvert.disabled = false;
+            const hint = document.getElementById('filament-hint');
+            const blocked = plates.filter(p => p.used.length > MAX_FILAMENTS);
+            plateBlocked = blocked.length > 0;
+            const messages = [];
+            if (plateBlocked) {
+                messages.push('More than four filaments on plate(s) ' + blocked.map(p => p.number).join(', ') +
+                    '. Reduce each of these plates to four filaments in your source slicer and upload again.');
             }
+            if (info.skipped_duplicates?.length) {
+                messages.push('Excluded off-plate duplicates of assigned parts (object IDs ' +
+                    info.skipped_duplicates.join(', ') + '). The original file is unchanged.');
+            }
+            warning.classList.toggle('hidden', !messages.length);
+            document.getElementById('selection-warning-text').textContent = messages.join(' ');
+            const splitOption = document.getElementById('separate-option');
+            splitOption.classList.toggle('hidden', plates.length <= 1);
+            splitOption.classList.toggle('block', plates.length > 1);
+            const recommendZIP = plates.length > 1 && info.recommended_mode === 'separate' && !plateBlocked;
+            document.getElementById('separate-plates').checked = recommendZIP;
+            hint.textContent = plates.length > 1 ?
+                'Keep all plates in one editable U1 project. Match each plate’s colors to your loaded spools in Snapmaker Orca, or export a ZIP with a filament map.' :
+                'Review the palette, then download one U1 3MF.';
+            if (recommendZIP) {
+                hint.textContent = 'ZIP recommended to preserve all colors. Snapmaker Orca can drop colors when these plates share one palette.';
+            }
+            for (const p of plates) {
+                const row = document.createElement('li');
+                const title = p.name === `Plate ${p.number}` ? p.name : `Plate ${p.number} · ${p.name}`;
+                row.textContent = `${title} — filaments ${p.used.join(', ')}`;
+                for (const [height, slot] of p.changes || []) {
+                    row.textContent += ` · switch to ${slot} at ${Number(height.toFixed(4))} mm`;
+                }
+                if (p.used.length > MAX_FILAMENTS) row.classList.add('text-amber-300');
+                list.appendChild(row);
+            }
+            btnConvert.disabled = plateBlocked;
 
             filaments.forEach((fil, index) => {
                 const mappedType = mapFilamentType(fil.type);
@@ -327,15 +334,10 @@
                     `<option value="${ft.type}"${ft.type === mappedType ? ' selected' : ''}>${ft.type}</option>`
                 ).join('');
 
-                const checkboxHtml = needsSelection
-                    ? `<input type="checkbox" class="filament-check w-5 h-5 rounded border-slate-500 bg-slate-600 text-cyan-500 focus:ring-cyan-500 cursor-pointer flex-shrink-0" data-fil-id="${fil.id}" aria-label="Select filament ${index + 1}">`
-                    : '';
-
                 const row = document.createElement('div');
                 row.className = 'bg-slate-700 p-4 rounded flex items-center justify-between gap-3';
                 row.dataset.id = fil.id;
                 row.innerHTML = `
-                    ${checkboxHtml}
                     <div class="flex items-center gap-3 min-w-0 flex-1">
                         <div class="w-8 h-8 rounded-full border border-gray-500 shadow flex-shrink-0"
                              style="background-color: ${fil.color}"></div>
@@ -358,13 +360,6 @@
                     </div>`;
                 container.appendChild(row);
             });
-
-            if (needsSelection) {
-                container.querySelectorAll('.filament-check').forEach(cb =>
-                    cb.addEventListener('change', updateSelectionState)
-                );
-                updateSelectionState();
-            }
         }
 
         // ----------------------------------------------------------------
@@ -374,13 +369,13 @@
             document.getElementById('step2').classList.add('hidden');
             document.getElementById('step1').classList.remove('hidden', 'opacity-50', 'pointer-events-none');
             document.getElementById('filament-list').innerHTML = '';
+            document.getElementById('plate-plan').replaceChildren();
             document.getElementById('file-upload').value = '';
             document.getElementById('selection-warning').classList.add('hidden');
-            document.getElementById('selection-counter').classList.add('hidden');
             hideError();
             setConverting(false);
             currentSessionId = '';
-            needsSelection   = false;
+            plateBlocked = false;
             btnConvert.disabled = false;
         });
 
@@ -397,30 +392,20 @@
         // Convert
         // ----------------------------------------------------------------
         btnConvert.addEventListener('click', async () => {
-            if (isConverting) return;
+            if (isConverting || plateBlocked) return;
             hideError();
 
             const colors = {};
-            if (needsSelection) {
-                document.querySelectorAll('.filament-check:checked').forEach(cb => {
-                    const id = cb.dataset.filId;
-                    colors[id] = {
-                        color: document.getElementById(`col-${id}`).value,
-                        type:  document.getElementById(`typ-${id}`).value,
-                    };
-                });
-            } else {
-                document.querySelectorAll('#filament-list > div').forEach(div => {
-                    const id = div.dataset.id;
-                    colors[id] = {
-                        color: document.getElementById(`col-${id}`).value,
-                        type:  document.getElementById(`typ-${id}`).value,
-                    };
-                });
-            }
+            document.querySelectorAll('#filament-list > div').forEach(div => {
+                const id = div.dataset.id;
+                colors[id] = {
+                    color: document.getElementById(`col-${id}`).value,
+                    type: document.getElementById(`typ-${id}`).value,
+                };
+            });
 
             if (Object.keys(colors).length === 0) {
-                showError('Please select at least one filament.');
+                showError('No project filaments could be mapped.');
                 return;
             }
 
@@ -430,7 +415,8 @@
                 const res  = await fetch('/convert', {
                     method:  'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body:    JSON.stringify({ session_id: currentSessionId, colors }),
+                    body:    JSON.stringify({ session_id: currentSessionId, colors,
+                        mode: document.getElementById('separate-plates').checked ? 'separate' : 'combined' }),
                 });
                 const data = await res.json();
 
