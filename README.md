@@ -45,7 +45,9 @@ On a trusted local installation, set `BL2U1_ORCA` to the slicer executable befor
 export BL2U1_ORCA="/Applications/Snapmaker Orca.app/Contents/MacOS/Snapmaker_Orca"
 ```
 
-This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined exports, the CLI reopens the project, checks the layer and prime tower settings and slices mixed-color plates in a temporary directory. The converter rejects skipped prime tower changes, unexpected filament use and missing scheduled switches. It discards the generated G-code and never sends a print. Missing plate previews may appear blank after export.
+This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined multi-plate exports, the CLI reopens the project, checks the layer and prime tower settings and slices mixed-color plates in a temporary directory.
+
+BL2U1 checks the tool commands in each test slice. If Orca generates a prime tower but selects fewer than two distinct tools, BL2U1 stops the export and identifies the plate, even if Orca reports success. It also checks filament use and scheduled switches. BL2U1 discards the generated G-code and never sends a print. Missing plate previews may appear blank after export.
 
 ### Installation
 
@@ -132,6 +134,7 @@ MIT License - feel free to use, modify, and distribute.
 
 ## Acknowledgments
 
+- Thanks to [Alan (@alandebortolo)](https://github.com/alandebortolo) for sharing the [prime tower check in u1-dryrun](https://github.com/DesignMaster-Solutions/u1-dryrun/blob/main/tools/dropped_toolchanges.py) in [Snapmaker Orca issue #1124](https://github.com/Snapmaker/OrcaSlicer/issues/1124#issuecomment-7892056685). It inspired BL2U1's independent check for dropped tool changes.
 - Snapmaker community for feedback and testing
 - Bambu Lab for the excellent .3mf format documentation
 

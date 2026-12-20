@@ -59,10 +59,38 @@ class LayerVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'plate.gcode'
             path.write_bytes(b'T1\n;AFTER_LAYER_CHANGE\n;1.64\nT0\n;AFTER_LAYER_CHANGE\n;1.8\nT0\n')
-            orca_verify._check_tool_changes(path, [(1.63999998, 1)])
+            orca_verify._check_tool_changes(path, [(1.63999998, 1)], 6)
             for event in [(1.64, 2), (1.80, 1), (1.48, 1)]:
                 with self.subTest(event=event), self.assertRaisesRegex(plates.Unsupported, 'ZIP'):
-                    orca_verify._check_tool_changes(path, [event])
+                    orca_verify._check_tool_changes(path, [event], 6)
+
+
+class PrimeTowerTests(unittest.TestCase):
+    def check_slice(self, data, schedule=None):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'plate_3.gcode'
+            path.write_bytes(data)
+            orca_verify._check_tool_changes(path, schedule, 3)
+
+    def test_tower_with_one_tool_rejects_repeated_selections_and_ignores_comments(self):
+        with self.assertRaisesRegex(plates.Unsupported, 'prime tower on plate 3.*ZIP'):
+            self.check_slice(
+                b'T4\n; WIPE_TOWER_START\n; T5\nM109 T5 S220\nT4 ; select again\n; WIPE_TOWER_START\n'
+            )
+
+    def test_tower_without_tool_selection_is_incomplete(self):
+        with self.assertRaisesRegex(plates.Unsupported, 'prime tower on plate 3'):
+            self.check_slice(b'; WIPE_TOWER_START\n; toolchange #1\n')
+
+    def test_single_color_without_tower_and_commented_tool_changes(self):
+        self.check_slice(b'T0\n; enable_prime_tower = 1\nT0\n')
+        self.check_slice(b' T4 ; first\r\n ; WIPE_TOWER_START\r\n\tT5; second\r\n')
+
+    def test_two_tools_do_not_bypass_scheduled_switches(self):
+        data = b'T4\n; WIPE_TOWER_START\nT5\n;AFTER_LAYER_CHANGE\n;1.64\nT4 ; switch back\n'
+        self.check_slice(data, [(1.64, 5)])
+        with self.assertRaisesRegex(plates.Unsupported, 'layer tool changes'):
+            self.check_slice(data, [(1.64, 6)])
 
 
 class PreviewTests(unittest.TestCase):

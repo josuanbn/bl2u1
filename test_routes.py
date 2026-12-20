@@ -2,12 +2,15 @@
 
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import orca_verify
 import plates
 from test_duplicates import fixture as duplicate_fixture
 from test_layers import scheduled_project
@@ -127,6 +130,33 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(
             [p.name for p in self.folder.iterdir()], [request['session_id'] + '_input.3mf']
         )
+
+    def test_one_tool_with_a_tower_blocks_download_despite_a_successful_slicer_summary(self):
+        request = self.request_for([1, 1, 1, 5, 6, 6])
+
+        def fake_run(command, **opts):
+            out = Path(command[command.index('--outputdir') + 1])
+            if '--export-3mf' in command:
+                shutil.copyfile(command[-1], out / command[command.index('--export-3mf') + 1])
+            else:
+                self.assertEqual(command[command.index('--slice') + 1], '2')
+                (out / 'plate_2.gcode').write_bytes(
+                    b'T4\n; WIPE_TOWER_START\nT4\n; filament used [mm] = 0, 0, 0, 0, 21, 12\n'
+                )
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            patch.object(orca_verify, 'executable', return_value='orca'),
+            patch.object(orca_verify.subprocess, 'run', side_effect=fake_run),
+        ):
+            response = self.client.post('/convert', json=request)
+        self.assertEqual(response.status_code, 400)
+        self.assertRegex(response.get_json()['error'], 'prime tower on plate 2.*ZIP')
+        self.assertEqual(
+            [p.name for p in self.folder.iterdir()], [request['session_id'] + '_input.3mf']
+        )
+        with self.download({**request, 'mode': 'separate'}, 'zip') as bundle:
+            self.assertIn('Filament-map.txt', bundle.namelist())
 
     def test_refuse_dropped_slots_and_invalid_modes(self):
         request = self.request_for([1, 2, 3, 1, 4, 5])

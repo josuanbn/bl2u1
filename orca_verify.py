@@ -123,25 +123,40 @@ def _layer_signature(z, cfg):
     return changes, curves, grid
 
 
-def _check_tool_changes(gcode, changes):
-    """Require an actual tool transition at each scheduled layer."""
-    if not changes:
-        return
-    pending = {(round(height, 4), slot) for height, slot in changes}
+def _check_tool_changes(gcode, changes, plate):
+    """Check the tool commands independently of Orca's filament summary and log."""
+    pending = {(round(height, 4), slot) for height, slot in changes or ()}
+    has_tower = False
+    selected = set()
     height = None
+    read_height = False
     active = None
     with gcode.open('rb') as lines:
-        for line in lines:
-            if line.strip() == b';AFTER_LAYER_CHANGE':
-                match = re.fullmatch(rb';([0-9]+(?:[.][0-9]+)?)', next(lines, b'').strip())
+        for raw in lines:
+            line = raw.strip()
+            if read_height:
+                match = re.fullmatch(rb';([0-9]+(?:[.][0-9]+)?)', line)
                 height = round(float(match[1]), 4) if match else None
+                read_height = False
+            if line.startswith(b'; WIPE_TOWER_START'):
+                has_tower = True
+            elif pending and line == b';AFTER_LAYER_CHANGE':
+                read_height = True
             elif line.startswith(b'T'):
-                match = re.fullmatch(rb'T(\d+)', line.strip())
+                match = re.fullmatch(rb'T(\d+)\s*(?:;.*)?', line)
                 if match:
                     slot = int(match[1]) + 1
+                    selected.add(slot)
                     if slot != active:
                         pending.discard((height, slot))
                     active = slot
+                    if len(selected) >= 2 and not pending:
+                        return
+    if has_tower and len(selected) < 2:
+        raise Unsupported(
+            f"Snapmaker Orca generated a prime tower on plate {plate} but selected fewer than "
+            "two tools. " + FALLBACK
+        )
     if pending:
         raise Unsupported("Snapmaker Orca did not retain all layer tool changes. " + FALLBACK)
 
@@ -236,7 +251,7 @@ def native_check(src, dest, expected):
             gcode = out / f'plate_{plate}.gcode'
             used = set()
             if gcode.is_file():
-                _check_tool_changes(gcode, changes.get(plate))
+                _check_tool_changes(gcode, changes.get(plate), plate)
                 # The slicer's final summary lists material consumption by logical slot.
                 with open(gcode, 'rb') as f:
                     f.seek(max(0, gcode.stat().st_size - 1024 * 1024))
