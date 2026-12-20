@@ -160,17 +160,28 @@ class RouteTests(unittest.TestCase):
         )
 
     def test_one_tool_with_a_tower_blocks_download_despite_a_successful_slicer_summary(self):
-        request = self.request_for([1, 1, 1, 5, 6, 6])
+        self.assert_second_plate_rejected([1, 1, 1], ['2'])
+
+    def test_good_multicolor_plate_does_not_mask_dropped_switches_on_the_next_plate(self):
+        self.assert_second_plate_rejected([1, 2, 2], ['1', '2'])
+
+    def assert_second_plate_rejected(self, first_slots, expected_slices):
+        request = self.request_for(first_slots + [5, 6, 6])
+        sliced = []
+        # Both summaries claim two colors. Only plate 1 actually selects both tools.
+        gcode = {
+            '1': b'T0\n; WIPE_TOWER_START\nT1\n; filament used [mm] = 10, 20, 0, 0, 0, 0\n',
+            '2': b'T4\n; WIPE_TOWER_START\nT4\n; filament used [mm] = 0, 0, 0, 0, 21, 12\n',
+        }
 
         def fake_run(command, **opts):
             out = Path(command[command.index('--outputdir') + 1])
             if '--export-3mf' in command:
                 shutil.copyfile(command[-1], out / command[command.index('--export-3mf') + 1])
             else:
-                self.assertEqual(command[command.index('--slice') + 1], '2')
-                (out / 'plate_2.gcode').write_bytes(
-                    b'T4\n; WIPE_TOWER_START\nT4\n; filament used [mm] = 0, 0, 0, 0, 21, 12\n'
-                )
+                plate = command[command.index('--slice') + 1]
+                sliced.append(plate)
+                (out / f'plate_{plate}.gcode').write_bytes(gcode[plate])
             return subprocess.CompletedProcess(command, 0)
 
         with (
@@ -178,6 +189,7 @@ class RouteTests(unittest.TestCase):
             patch.object(orca_verify.subprocess, 'run', side_effect=fake_run),
         ):
             response = self.client.post('/convert', json=request)
+        self.assertEqual(sliced, expected_slices)
         self.assertEqual(response.status_code, 400)
         self.assertRegex(response.get_json()['error'], 'prime tower on plate 2.*ZIP')
         self.assertCountEqual(
