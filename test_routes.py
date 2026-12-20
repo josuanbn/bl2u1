@@ -99,20 +99,29 @@ class RouteTests(unittest.TestCase):
             self.assertEqual([p['used'] for p in plan], [[1, 2, 3], [1, 2]])
             self.assertEqual(plan[0]['name'], 'First')
 
-    def test_analyze_reports_omitted_duplicates_and_recommends_zip_for_risky_layouts(self):
+    def test_analyze_reports_duplicates_and_defaults_to_a_single_project(self):
         info = self.analyze(duplicate_fixture()).get_json()
         self.assertEqual(info['skipped_duplicates'], ['9'])
         self.assertEqual(info['recommended_mode'], 'combined')
         with scheduled_project() as source:
             info = self.analyze(source.fp).get_json()
-        self.assertEqual(info['recommended_mode'], 'separate')
+        self.assertEqual(info['recommended_mode'], 'combined')
         self.assertEqual(info['plates'][0]['changes'], [[1.6399999856948853, 6]])
         self.assertEqual(info['plates'][0]['used'], [1, 2, 3, 6])
         self.assertEqual(info['skipped_duplicates'], [])
 
-    def test_unverifiable_layout_offers_zip_without_publishing_a_partial_file(self):
-        request = self.request_for([1, 2, 3, 1, 4, 5])
-        response = self.client.post('/convert', json=request)
+    def test_disjoint_palettes_keep_their_slots_without_a_local_slicer(self):
+        request = self.request_for([1, 2, 2, 5, 6, 6])
+        with self.download(request, '3mf') as output:
+            cfg = plates.settings(output)
+            self.assertEqual(cfg[plates.ADHESION], ['200'] + ['100'] * 5)
+            self.assertEqual(cfg['enable_prime_tower'], '1')
+            self.assertEqual([p['used'] for p in plates.inspect(output)[1]], [[1, 2], [5, 6]])
+
+    def test_incomplete_categories_offer_zip_without_publishing_a_partial_file(self):
+        request = self.request_for([1, 2, 2, 5, 6, 6])
+        with patch.object(plates, '_adhesion_categories', return_value=['100']):
+            response = self.client.post('/convert', json=request)
         self.assertEqual(response.status_code, 400)
         self.assertIn('ZIP', response.get_json()['error'])
         self.assertEqual(

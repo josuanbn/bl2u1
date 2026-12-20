@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import orca_verify
 import plates
@@ -10,6 +11,22 @@ from test_layers import SCHEDULE
 
 
 class LayerVerificationTests(unittest.TestCase):
+    def test_success_exit_with_empty_tool_change_rejects_export(self):
+        def fake_run(command, **opts):
+            self.assertIn('--debug', command)
+            opts['stdout'].write(b'[warning] WipeTower2: emitting an empty tool change result\n')
+            return orca_verify.subprocess.CompletedProcess(command, 0)
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(orca_verify, 'executable', return_value='orca'),
+            patch.object(orca_verify.subprocess, 'run', side_effect=fake_run),
+        ):
+            dest = Path(folder) / 'out.3mf'
+            with self.assertRaisesRegex(plates.Unsupported, 'skipped.*ZIP'):
+                orca_verify.native_check('u1_template.3mf', dest, {1: {5, 6}})
+            self.assertFalse(dest.exists())
+
     def test_native_renumbering_and_rounding_preserve_curves_on_the_same_part(self):
         def signature(key, uuid, step='0.16', last='0.10', schedule=SCHEDULE):
             data = io.BytesIO()

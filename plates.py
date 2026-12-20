@@ -251,13 +251,6 @@ class Project:
     def plan(self):
         return [{k: p[k] for k in ('number', 'name', 'used', 'changes')} for p in self.plates]
 
-    def combined_order(self):
-        return combined_order([p['used'] for p in self.plates], range(1, len(self.filaments) + 1))
-
-    def combined_slots(self):
-        order = self.combined_order()
-        return {p['number']: {order.index(i) + 1 for i in p['used']} for p in self.plates}
-
 
 def geometry_dependencies(ids, res, docpaths):
     """Walk internal components and resolve references to external objects by file."""
@@ -605,7 +598,7 @@ def apply_layer_settings(project, ps, config, files):
         files[HEIGHTS] = ('\n'.join(lines) + '\n').encode('ascii')
 
 
-def _tool_change_file(ps, config, remap, *, split=False):
+def _tool_change_file(ps, config, remap=None):
     """Rebuild from validated numbers and the edited palette, on the original layer grid."""
     if not any(p['changes'] for p in ps):
         return {}
@@ -615,7 +608,7 @@ def _tool_change_file(ps, config, remap, *, split=False):
         if not p['changes']:
             continue
         node = ET.SubElement(root, 'plate')
-        ET.SubElement(node, 'plate_info', id=str(1 if split else p['number']))
+        ET.SubElement(node, 'plate_info', id=str(1 if remap is not None else p['number']))
         last_layer = -1
         for height, old in p['changes']:
             index = round((height - first) / step)
@@ -627,7 +620,7 @@ def _tool_change_file(ps, config, remap, *, split=False):
             ):
                 raise Unsupported("Tool change heights must fall on distinct printable layers.")
             last_layer = index
-            slot = remap[old]
+            slot = remap[old] if remap is not None else old
             ET.SubElement(
                 node,
                 'layer',
@@ -901,7 +894,7 @@ def convert(
             out_cfg[k] = str(remap[original_choice]) if original_choice else '0'
         files = {}
         apply_layer_settings(project, [p], out_cfg, files)
-        files.update(_tool_change_file([p], out_cfg, remap, split=True))
+        files.update(_tool_change_file([p], out_cfg, remap))
         files.update(
             {
                 MAIN: paint_in(tree(so), remap)[0],
@@ -986,16 +979,25 @@ def convert(
     return summary
 
 
-# Logical project slots exceed the U1's four physical toolheads. Group the
-# colours needed together at the front before reverting to the source order.
-# Some Snapmaker Orca releases collapse colours when slicing multi-plate
-# projects with gaps in a plate's active slot indices.
-def combined_order(plate_sets, all_slots):
-    groups = sorted(
-        {tuple(sorted(s)) for s in plate_sets if len(s) > 1},
-        key=lambda s: (len(s), -sum(set(s) <= set(t) for t in plate_sets), s),
-    )
-    return list(dict.fromkeys([s for group in groups for s in group] + list(all_slots)))
+# Snapmaker Orca 2.4.2 U1 filament presets. Older templates omit this field.
+ADHESION = 'filament_adhesiveness_category'
+U1_CATEGORIES = {'PLA': '100', 'ABS': '200', 'PETG': '300', 'PETG-HF': '300', 'TPU': '600'}
+
+
+def _adhesion_categories(options, profile_cfg):
+    """The prime tower needs a category for every logical slot, including padding."""
+    categories = U1_CATEGORIES.copy()
+    if profile_cfg:
+        types = profile_cfg['filament_type']
+        values = profile_cfg.get(ADHESION)
+        if isinstance(values, list) and len(values) == len(types):
+            for kind, value in zip(types, values):
+                if re.fullmatch(r'[0-9]{1,5}', str(value)):
+                    categories[kind] = str(value)
+    try:
+        return [categories[o['type']] for o in options]
+    except KeyError as exc:
+        raise Unsupported(f"Missing U1 filament adhesion category for {exc.args[0]}.") from None
 
 
 MATERIAL_KEYS = {
@@ -1062,6 +1064,9 @@ def material_config(base, order, colours, profiles, profile_cfg):
     config['filament_colour'] = [o['color'][:7].upper() + 'FF' for o in options]
     config['filament_type'] = [o['type'] for o in options]
     config['filament_settings_id'] = [profiles[o['type']] for o in options]
+    # A singleton default makes Orca plan category 0 for later slots but look
+    # up category 100 when emitting tool changes, silently skipping switches.
+    config[ADHESION] = _adhesion_categories(options, profile_cfg)
     return config
 
 
@@ -1073,14 +1078,13 @@ def convert_combined(
     original, main, src = project.models, project.main, project.config
     count, ps = project.count, project.plates
     check_export(z, ps)
-    order = project.combined_order()
-    remap = {old: i + 1 for i, old in enumerate(order)}
+    order = range(1, len(project.filaments) + 1)
     size = max(MAX_TOOLS, len(order))
     config = material_config(base, order, colours, profiles, profile_cfg)
     config['enable_support'] = '1' if src.get('enable_support') in ('1', True) else '0'
     for key in ('support_filament', 'support_interface_filament'):
         original_choice = int(src.get(key, '0')) if any(p['support'] for p in ps) else 0
-        config[key] = str(remap[original_choice]) if original_choice else '0'
+        config[key] = str(original_choice)
     matrix = src.get('flush_volumes_matrix')
     if (
         isinstance(matrix, list)
@@ -1088,7 +1092,7 @@ def convert_combined(
         and all(re.fullmatch(r'\d+(?:\.\d+)?', str(x)) for x in matrix)
     ):
         config['flush_volumes_matrix'] = [
-            str(matrix[(order[i] - 1) * len(order) + order[j] - 1])
+            str(matrix[i * len(order) + j])
             if i < len(order) and j < len(order)
             else '0'
             if i == j
@@ -1121,21 +1125,12 @@ def convert_combined(
         meta_set(plate, 'filament_maps', ' '.join(['1'] * size))
     supported_objects = set().union(*(p['objects'] for p in ps if p['support']))
     for obj in original.findall('object'):
-        for m in obj.findall('.//metadata'):
-            key = m.get('key')
-            if key not in ('extruder', 'support_filament', 'support_interface_filament'):
-                continue
-            raw = m.get('value', '0')
-            if raw == '0':
-                if key == 'extruder' and m in obj.findall('metadata'):
-                    m.set('value', str(remap[1]))
-                continue
-            if key != 'extruder' and obj.get('id') not in supported_objects:
-                m.set('value', '0')
-            else:
-                m.set('value', str(remap[int(raw)]))
-        if obj.find('metadata[@key="extruder"]') is None:
-            meta_set(obj, 'extruder', remap[1])
+        if metas(obj).get('extruder', '0') == '0':
+            meta_set(obj, 'extruder', 1)
+        if obj.get('id') not in supported_objects:
+            for m in obj.iter('metadata'):
+                if m.get('key') in ('support_filament', 'support_interface_filament'):
+                    m.set('value', '0')
     for node in original.findall('assemble'):
         original.remove(node)
     if application:
@@ -1144,10 +1139,10 @@ def convert_combined(
                 m.text = application
     replacements = {}
     apply_layer_settings(project, ps, config, replacements)
-    replacements.update(_tool_change_file(ps, config, remap))
+    replacements.update(_tool_change_file(ps, config))
     replacements.update(
         {
-            MAIN: paint_in(tree(main), remap)[0],
+            MAIN: tree(main),
             MODELS: tree(original),
             SLICE: slice_header,
             PROJECT: json.dumps(config, ensure_ascii=False, indent=2).encode(),
@@ -1159,12 +1154,11 @@ def convert_combined(
         for path in z.namelist():
             if path in replacements:
                 continue
-            elif path.startswith('3D/') and path.endswith('.model'):
-                target.writestr(path, paint_in(z.read(path), remap)[0])
             elif (
-                path == RELS
+                (path.startswith('3D/') and path.endswith('.model'))
+                or path == RELS
                 or keep_resource(path)
                 or (path.startswith('Metadata/') and path.endswith('.png'))
             ):
                 target.writestr(path, z.read(path))
-    return project.combined_slots()
+    return {p['number']: set(p['used']) for p in ps}

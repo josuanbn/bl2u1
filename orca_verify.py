@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from plates import (
+    ADHESION,
     HEIGHTS,
     MAIN,
     MODELS,
@@ -92,9 +93,12 @@ def executable():
     return str(path)
 
 
-def needs_verification(expected):
-    """Some Orca versions collapse paint outside the first N slots on an N-color plate."""
-    return any(len(ids) > 1 and ids != set(range(1, len(ids) + 1)) for ids in expected.values())
+def _check_categories(cfg):
+    """A missing category can suppress a tool change even with valid face paint."""
+    categories = cfg.get(ADHESION)
+    if not isinstance(categories, list) or len(categories) != len(cfg['filament_colour']):
+        raise Unsupported("Incomplete prime tower filament settings. " + FALLBACK)
+    return categories
 
 
 def _layer_signature(z, cfg):
@@ -146,10 +150,8 @@ def native_check(src, dest, expected):
     """Normalize the unsliced 3MF and check the actual mixed-colour output."""
     exe = executable()
     if not exe:
-        if needs_verification(expected):
-            raise Unsupported(
-                "This server needs Snapmaker Orca to verify this project's shared colors. " + FALLBACK
-            )
+        with zipfile.ZipFile(src) as source:
+            _check_categories(settings(source))
         shutil.copyfile(src, dest)
         return
     deadline = time.monotonic() + 180
@@ -166,14 +168,21 @@ def native_check(src, dest, expected):
             if duration <= 0:
                 raise Unsupported("Snapmaker Orca took too long to check this project. " + FALLBACK)
             try:
-                p = subprocess.run(
-                    [exe, '--allow-newer-file', '--datadir', str(config)] + args,
-                    cwd=work,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=duration,
-                    check=False,
-                )
+                # Orca can return success after skipping a planned tool change.
+                with tempfile.TemporaryFile(dir=work) as log:
+                    p = subprocess.run(
+                        [exe, '--debug', '2', '--allow-newer-file', '--datadir', str(config)] + args,
+                        cwd=work,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        timeout=duration,
+                        check=False,
+                    )
+                    log.seek(0)
+                    if any(b'emitting an empty tool change result' in line for line in log):
+                        raise Unsupported(
+                            "Snapmaker Orca skipped a prime tower tool change. " + FALLBACK
+                        )
             except subprocess.TimeoutExpired:
                 raise Unsupported(
                     "Snapmaker Orca took too long to check this project. " + FALLBACK
@@ -194,6 +203,8 @@ def native_check(src, dest, expected):
                     cfg['printer_settings_id'],
                     cfg['filament_colour'],
                     cfg['filament_settings_id'],
+                    _check_categories(cfg),
+                    cfg.get('enable_prime_tower'),
                     [
                         (
                             metas(p).get('plater_id'),

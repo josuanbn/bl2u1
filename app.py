@@ -169,8 +169,6 @@ def analyze():
     try:
         with zipfile.ZipFile(filepath) as source:
             project = plates.read_project(source)
-            expected = project.combined_slots()
-            recommend_zip = len(project.plates) > 1 and orca_verify.needs_verification(expected)
     except PROJECT_ERRORS as error:
         os.remove(filepath)
         return jsonify({'error': f'Cannot analyze this Bambu project: {error}'}), 400
@@ -180,7 +178,7 @@ def analyze():
         filaments=project.filaments,
         plates=project.plan(),
         skipped_duplicates=project.skipped_duplicates,
-        recommended_mode='separate' if recommend_zip else 'combined',
+        recommended_mode='combined',
     )
 
 

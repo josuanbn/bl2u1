@@ -100,10 +100,26 @@ class PlateTests(unittest.TestCase):
             self.assertEqual(xs, ['135.5'] * 3 + ['459.5'] * 3)
             self.assertFalse(any(n.lower().endswith('.gcode') for n in z.namelist()))
 
-    def test_shared_colour_pairs_get_front_slots(self):
-        self.assertEqual(
-            plates.combined_order([[1], [2, 5, 6], [5, 6], [3]], range(1, 7)), [5, 6, 2, 1, 3, 4]
-        )
+    def test_prime_tower_categories_follow_materials_and_padding(self):
+        profiles = {kind: kind for kind in ('PLA', 'PETG-HF', 'ABS', 'TPU', 'PETG')}
+        colors = {str(i): {'type': kind, 'color': '#123456'} for i, kind in enumerate(profiles, 1)}
+        with zipfile.ZipFile('u1_template.3mf') as z:
+            base = plates.settings(z)
+        base[plates.ADHESION] = ['100']  # A singleton default cannot cover later slots.
+        config = plates.material_config(base, [4, 3, 2, 1, 5], colors, profiles, None)
+        self.assertEqual(config[plates.ADHESION], ['600', '200', '300', '100', '300'])
+        self.assertEqual(len(config['nozzle_diameter']), 4)
+        self.assertEqual(config['enable_prime_tower'], '1')
+        split = plates.material_config(base, [2, 4], colors, profiles, None)
+        self.assertEqual(split[plates.ADHESION], ['300', '600', '100', '100'])
+
+    def test_use_categories_from_custom_filament_presets(self):
+        options = [{'type': 'Custom'}, {'type': 'PLA'}]
+        profile = {'filament_type': ['PLA', 'Custom'], plates.ADHESION: ['101', '402']}
+        self.assertEqual(plates._adhesion_categories(options, profile), ['402', '101'])
+        profile[plates.ADHESION] = ['100']
+        with self.assertRaisesRegex(plates.Unsupported, 'Custom'):
+            plates._adhesion_categories(options, profile)
 
     def test_too_many_on_one_plate_never_discards_a_colour(self):
         b, cfg = fixture(5)

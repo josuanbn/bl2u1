@@ -311,7 +311,7 @@
             const recommendZIP = plates.length > 1 && info.recommended_mode === 'separate' && !plateBlocked;
             document.getElementById('separate-plates').checked = recommendZIP;
             hint.textContent = plates.length > 1 ?
-                'Keep all plates in one editable U1 project or export a ZIP with a filament map.' :
+                'Keep all plates in one editable U1 project. Match each plate’s colors to your loaded spools in Snapmaker Orca, or export a ZIP with a filament map.' :
                 'Review the palette, then download one U1 3MF.';
             if (recommendZIP) {
                 hint.textContent = 'ZIP recommended to preserve all colors. Snapmaker Orca can drop colors when these plates share one palette.';

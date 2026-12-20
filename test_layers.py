@@ -53,14 +53,14 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(layer.get('color'), '#987654')
         self.assertEqual(cfg['filament_colour'][slot - 1], '#987654FF')
 
-    def test_combined_uses_new_palette_order_and_color(self):
+    def test_combined_keeps_slot_order_and_uses_edited_color(self):
         out = io.BytesIO()
         with scheduled_project() as z:
             self.assertEqual(plates.inspect(z)[1][0]['used'], [1, 2, 3, 6])
             expected = plates.convert_combined(z, out, self.config, *self.args)
-        self.assertEqual(expected[1], {3, 4, 5, 6})
+        self.assertEqual(expected[1], {1, 2, 3, 6})
         with zipfile.ZipFile(out) as z:
-            self.assert_change(z, 1, 3)
+            self.assert_change(z, 1, 6)
 
     def test_split_rebases_plate_and_preserves_only_its_own_schedule(self):
         schedule = SCHEDULE.replace('id="1"', 'id="2"').replace('extruder="6"', 'extruder="3"')

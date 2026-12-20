@@ -21,12 +21,12 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
 
 1. Upload your Bambu Lab .3mf file
 2. Review each plate's filament list and adjust the U1 materials and colors.
-3. Click **Convert and Download**. Leave **Export separate plates as a ZIP** checked when recommended. You get one project per nonempty plate and a filament map. With the box unchecked, the converter tries to keep all plates in one project.
+3. Click **Convert and Download** for one editable 3MF with the original plate names and filament order. For one project per nonempty plate and a filament map, check **Export separate plates as a ZIP** before converting.
 4. Open the result in **Snapmaker Orca**, assign the spools for each plate and slice before printing. The converter discards the original Bambu G-code.
 
 For example, a project can use white, blue, black and gray on the first plate and swap blue for red on the second. Each plate fits the U1's four tools, even though the project has five colors. If a plate needs a fifth filament, edit that plate in the source slicer and upload again.
 
-For the [Enterprise-D profile in issue #6](https://github.com/josuanbn/bl2u1/issues/6), use the ZIP. Snapmaker Orca 2.4.2 dropped colors on plates 3, 4 and 7 in the combined project. All 11 separate projects sliced with the expected colors, including the switches on plates 6, 9 and 11.
+The [Enterprise-D profile in issue #6](https://github.com/josuanbn/bl2u1/issues/6) uses six project colors. All 11 plates sliced with the expected colors in one editable project in Snapmaker Orca 2.4.2. Choose the spools for each plate in the print dialog. For example, plate 3 uses the dark gray and red in project slots 5 and 6.
 
 ## Self-Hosting
 
@@ -37,7 +37,7 @@ For the [Enterprise-D profile in issue #6](https://github.com/josuanbn/bl2u1/iss
 
 ### Optional verification with Snapmaker Orca
 
-The web app runs without a slicer. Some versions of Snapmaker Orca lose colors when a mixed-color plate skips slots in the shared palette. For those layouts, the app preselects the ZIP and requires local verification to export a combined project.
+Both export modes work without a local slicer. You can also have Snapmaker Orca check combined projects before download.
 
 On a trusted local installation, set `BL2U1_ORCA` to the slicer executable before starting the app. On macOS, for example, run
 
@@ -45,7 +45,7 @@ On a trusted local installation, set `BL2U1_ORCA` to the slicer executable befor
 export BL2U1_ORCA="/Applications/Snapmaker Orca.app/Contents/MacOS/Snapmaker_Orca"
 ```
 
-This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined exports, the CLI reopens the project, checks the layer settings and slices mixed-color plates in a temporary directory. It checks filament use and scheduled tool changes, then discards the generated G-code. It never sends a print. Missing plate previews may appear blank after export.
+This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined exports, the CLI reopens the project, checks the layer and prime tower settings and slices mixed-color plates in a temporary directory. The converter rejects skipped prime tower changes, unexpected filament use and missing scheduled switches. It discards the generated G-code and never sends a print. Missing plate previews may appear blank after export.
 
 ### Installation
 
@@ -94,7 +94,9 @@ The converter performs the following transformations:
 2. **Filament Mapping**: Remaps filament types to U1 compatible profiles
 3. **Color Preservation**: Maintains all color painting data from the original file
 4. **Support Detection**: Uses the project's support setting and preserves object-level overrides.
-5. **Logical palette**: Combined exports can reorder filament slots to group colors used together. Separate exports renumber each plate's slots starting at one. Both pad small palettes to four slots.
+5. **Logical palette**: Combined exports preserve the source slot numbers and face paint. Separate exports renumber each plate's slots starting at one. Both pad small palettes to four slots.
+
+Snapmaker Orca 2.4.2 can silently skip tool changes when the prime tower has only a single default adhesion category and a plate uses other slots. The converter writes one `filament_adhesiveness_category` value per project slot, including padding. It uses the material profile when available and the [Snapmaker U1 preset categories](https://github.com/Snapmaker/snapmaker-profiles/tree/655b5b7f1711d1aa64d5fd00e061ba76514b0e4c/Snapmaker/filament) for the bundled materials.
 
 The converter rebuilds supported layer switches from their heights and remapped slots. It assigns variable-height profiles to explicit object IDs before splitting. For these projects it also retains compatible wall counts, sparse infill percentages and manual tree supports.
 
