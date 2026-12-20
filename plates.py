@@ -9,7 +9,8 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import pairwise
 from xml.parsers import expat
 
 PROJECT = 'Metadata/project_settings.config'
@@ -17,6 +18,8 @@ MODELS = 'Metadata/model_settings.config'
 SLICE = 'Metadata/slice_info.config'
 MAIN = '3D/3dmodel.model'
 RELS = '3D/_rels/3dmodel.model.rels'
+HEIGHTS = 'Metadata/layer_heights_profile.txt'
+LAYERS = 'Metadata/custom_gcode_per_layer.xml'
 CORE = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02'
 PROD = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06'
 ET.register_namespace('', CORE)
@@ -242,6 +245,18 @@ class Project:
     count: int  # Includes empty plates for positioning in the original grid.
     plates: list
     filaments: list
+    skipped_duplicates: list[str] = field(default_factory=list)
+    height_profiles: dict = field(default_factory=dict)
+
+    def plan(self):
+        return [{k: p[k] for k in ('number', 'name', 'used', 'changes')} for p in self.plates]
+
+    def combined_order(self):
+        return combined_order([p['used'] for p in self.plates], range(1, len(self.filaments) + 1))
+
+    def combined_slots(self):
+        order = self.combined_order()
+        return {p['number']: {order.index(i) + 1 for i in p['used']} for p in self.plates}
 
 
 def geometry_dependencies(ids, res, docpaths):
@@ -281,6 +296,352 @@ def geometry_dependencies(ids, res, docpaths):
     return dependencies, references
 
 
+def transform_values(node):
+    try:
+        values = [float(v) for v in node.get('transform', '1 0 0 0 1 0 0 0 1 0 0 0').split()]
+    except ValueError:
+        raise Unsupported("Invalid geometry transform.") from None
+    if len(values) != 12 or not all(math.isfinite(v) for v in values):
+        raise Unsupported("Invalid geometry transform.")
+    return values
+
+
+def duplicate_signature(item, obj, res):
+    """Compare self-contained copies, ignoring only IDs, production UUIDs and XY placement."""
+    key = item.get('objectid')
+    resource = res.get(key)
+    if key not in obj or resource is None or item.get('printable', '1') != '1':
+        return None
+    component = resource.find('{*}components/{*}component')
+    if (
+        component is None
+        or not component.get(f'{{{PROD}}}path')
+        or len(resource) != 1
+        or len(resource[0]) != 1
+    ):
+        return None
+    resource, model, placement = map(copy.deepcopy, (resource, obj[key], item))
+    resource.attrib.pop('id')
+    model.attrib.pop('id')
+    placement.attrib.pop('objectid')
+    transform = transform_values(placement)
+    transform[9:11] = [0, 0]
+    placement.set('transform', ' '.join(map(str, transform)))
+    for node in (resource, resource[0][0], placement):
+        node.attrib.pop(f'{{{PROD}}}UUID', None)
+    return tuple(tree(node).strip() for node in (resource, model, placement))
+
+
+def mesh_footprint(z, component, item):
+    """Bound the referenced mesh in build coordinates, relative to the item's XY."""
+    part = transform_values(component)
+    placement = transform_values(item)
+    placement[9:11] = [0, 0]
+    low, high = [math.inf] * 2, [-math.inf] * 2
+    selected = False
+
+    def transform(point, matrix):
+        return [matrix[9 + i] + sum(point[j] * matrix[3 * j + i] for j in range(3)) for i in range(3)]
+
+    def start(name, attrs):
+        nonlocal selected
+        tag = name.rsplit('}', 1)[-1]
+        if tag == 'model' and attrs.get('unit', 'millimeter') != 'millimeter':
+            raise Unsupported("Only millimeter projects are supported.")
+        if tag == 'object':
+            selected = attrs.get('id') == component.get('objectid')
+        elif selected and tag == 'vertex':
+            try:
+                point = [float(attrs.get(k, 'nan')) for k in 'xyz']
+            except ValueError:
+                raise Unsupported("Invalid external mesh vertex.") from None
+            world = transform(transform(point, part), placement)
+            for i in range(2):
+                if not math.isfinite(world[i]):
+                    raise Unsupported("Invalid external mesh vertex.")
+                low[i] = min(low[i], world[i])
+                high[i] = max(high[i], world[i])
+
+    def end(name):
+        nonlocal selected
+        if name.rsplit('}', 1)[-1] == 'object':
+            selected = False
+
+    # Stream the shared model already checked by external_objects. The build
+    # item's origin alone cannot prove that the complete object is off the bed.
+    parser = expat.ParserCreate(namespace_separator='}')
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    with z.open(component.get(f'{{{PROD}}}path').lstrip('/')) as stream:
+        parser.ParseFile(stream)
+    if not math.isfinite(low[0]):
+        raise Unsupported("Missing external mesh vertices.")
+    return low, high
+
+
+def omit_off_plate_duplicates(z, project, obj, res, instances, assigned):
+    """Omit only independent copies whose entire footprint is off every source plate."""
+    missing = [
+        key for key, items in instances.items() for i in range(len(items)) if (key, i) not in assigned
+    ]
+    if not missing:
+        return
+    error = "Some build objects aren't assigned to a supported plate."
+    linked = {
+        c.get('objectid')
+        for c in project.main.findall('.//{*}component')
+        if not c.get(f'{{{PROD}}}path')
+    }
+    if any(
+        key in linked or len(instances[key]) != 1 or not NUM.fullmatch(key or '') for key in missing
+    ):
+        raise Unsupported(error)
+
+    lo, hi = bounds(project.config)
+    width, height = [hi[i] - lo[i] for i in range(2)]
+    if width <= 0 or height <= 0:
+        raise Unsupported("Unsupported print bed geometry.")
+    cols = math.isqrt(project.count - 1) + 1
+    beds = [
+        (lo[0] + i % cols * width * 1.2, lo[1] - i // cols * height * 1.2) for i in range(project.count)
+    ]
+    originals = defaultdict(list)
+    for plate in project.plates:
+        for key, item in plate['pairs']:
+            if key in project.height_profiles:
+                # A curve on either copy makes the print settings different.
+                continue
+            signature = duplicate_signature(item, obj, res)
+            if signature:
+                originals[signature].append((item, beds[plate['number'] - 1]))
+
+    footprints = {}
+    for key in missing:
+        item = instances[key][0]
+        signature = duplicate_signature(item, obj, res)
+        if key in project.height_profiles or signature not in originals:
+            raise Unsupported(error)
+        if signature not in footprints:
+            low, high = mesh_footprint(z, res[key][0][0], item)
+            for source, (x, y) in originals[signature]:
+                sx, sy = transform_values(source)[9:11]
+                if (
+                    x <= sx + low[0] <= sx + high[0] <= x + width
+                    and y <= sy + low[1] <= sy + high[1] <= y + height
+                ):
+                    break
+            else:
+                raise Unsupported(error)
+            footprints[signature] = low, high
+        low, high = footprints[signature]
+        dx, dy = transform_values(item)[9:11]
+        if any(
+            dx + low[0] <= x + width
+            and dx + high[0] >= x
+            and dy + low[1] <= y + height
+            and dy + high[1] >= y
+            for x, y in beds
+        ):
+            raise Unsupported(error)
+
+    # Only the parsed copies change, and only after every omission is proven safe.
+    for key in missing:
+        project.main.find('{*}build').remove(instances[key][0])
+        project.main.find('{*}resources').remove(res[key])
+        project.models.remove(obj[key])
+    for group in project.models.findall('assemble'):
+        for entry in group.findall('assemble_item'):
+            if entry.get('object_id') in missing:
+                group.remove(entry)
+    project.skipped_duplicates.extend(missing)
+
+
+def _height(value):
+    """Accept a positive decimal distance in mm, never slicer expressions."""
+    if not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,20})?', str(value)) or float(value) <= 0:
+        raise Unsupported("Invalid tool change or layer height.")
+    return float(value)
+
+
+def read_tool_changes(z):
+    """Read only Bambu's declarative height/slot pairs, never arbitrary G-code."""
+    if LAYERS not in z.namelist():
+        return {}
+    if z.getinfo(LAYERS).file_size > 1024 * 1024:
+        raise Unsupported("Too many layer commands.")
+    data = z.read(LAYERS)
+    error = "Only height-based tool changes are supported. Remove other custom layer commands."
+    if b'\0' in data or b'<!DOCTYPE' in data:
+        raise Unsupported(error)
+    root = ET.fromstring(data)
+    if (
+        root.tag != 'custom_gcodes_per_layer'
+        or root.attrib
+        or any((node.text or '').strip() or (node.tail or '').strip() for node in root.iter())
+    ):
+        raise Unsupported(error)
+    changes = {}
+    seen = set()
+    for plate in root:
+        if (
+            plate.tag != 'plate'
+            or plate.attrib
+            or len(plate) < 2
+            or plate[0].tag != 'plate_info'
+            or set(plate[0].attrib) != {'id'}
+            or not NUM.fullmatch(plate[0].get('id'))
+            or plate[-1].tag != 'mode'
+            or plate[-1].attrib != {'value': 'MultiAsSingle'}
+            or any(len(child) for child in plate)
+        ):
+            raise Unsupported(error)
+        number = int(plate[0].get('id'))
+        if number in seen:
+            raise Unsupported("Repeated plate in layer commands.")
+        seen.add(number)
+        events = []
+        for layer in plate[1:-1]:
+            if (
+                layer.tag != 'layer'
+                or set(layer.attrib) != {'type', 'extruder', 'top_z', 'gcode', 'color', 'extra'}
+                or layer.get('type') != '2'
+                or layer.get('gcode') != 'tool_change'
+                or layer.get('extra') != ''
+                or not NUM.fullmatch(layer.get('extruder'))
+                or not re.fullmatch(r'#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', layer.get('color'))
+            ):
+                raise Unsupported(error)
+            height = _height(layer.get('top_z'))
+            if events and height <= events[-1][0]:
+                raise Unsupported("Tool changes must have increasing heights.")
+            events.append((height, int(layer.get('extruder'))))
+        # Bambu may retain an empty mode entry even for a deleted plate.
+        if events:
+            changes[number] = events
+    return changes
+
+
+def set_layer_grid(src, config):
+    minimum = max(map(float, config['min_layer_height']))
+    maximum = min(map(float, config['max_layer_height']))
+    for key in ('initial_layer_print_height', 'layer_height'):
+        value = _height(src.get(key))
+        if not minimum <= value <= maximum:
+            raise Unsupported("Source layer heights are outside the U1 profile's range.")
+        config[key] = str(value)
+
+
+def read_height_profiles(z, instances):
+    """Legacy indices count distinct objects in build order, before any omissions."""
+    if HEIGHTS not in z.namelist():
+        return {}
+    error = "Unsupported variable layer height profile."
+    if z.getinfo(HEIGHTS).file_size > 4 * 1024 * 1024:
+        raise Unsupported(error)
+    lines = z.read(HEIGHTS).decode('ascii').splitlines()
+    if lines and lines[0] == 'layer_heights_profile_format_version=1':
+        lines.pop(0)
+    by_id = lines and lines[0] == 'layer_heights_profile_format_version=2'
+    order = list(instances)
+    profiles = {}
+    for raw in lines[1:] if by_id else lines:
+        if not raw.strip():
+            continue
+        key, sep, values = raw.partition('|')
+        ref = key.removeprefix('object_id=')
+        if not sep or key == ref or not NUM.fullmatch(ref):
+            raise Unsupported(error)
+        if not by_id:
+            if int(ref) > len(order):
+                raise Unsupported(error)
+            ref = order[int(ref) - 1]
+        if ref not in instances or ref in profiles or not NUM.fullmatch(ref):
+            raise Unsupported(error)
+        fields = values.rstrip(';').split(';')
+        if (
+            len(fields) < 4
+            or len(fields) % 2
+            or any(not re.fullmatch(r'[0-9]{1,3}(?:[.][0-9]{1,20})?', v) for v in fields)
+        ):
+            raise Unsupported(error)
+        levels = list(map(float, fields[::2]))
+        if levels[0] != 0 or any(b < a for a, b in pairwise(levels)):
+            raise Unsupported(error)
+        profiles[ref] = fields
+    return profiles
+
+
+def apply_layer_settings(project, ps, config, files):
+    """Use explicit object IDs so split files keep the right variable-height curves."""
+    src = project.config
+    if any(p['changes'] for p in project.plates) or project.height_profiles:
+        set_layer_grid(src, config)
+        # Keep only compatible process values. Never import printer or machine code.
+        if src.get('support_type') == 'tree(manual)' and config.get('enable_support') == '1':
+            config['support_type'] = 'tree(manual)'
+        if re.fullmatch(r'(?:[0-9]{1,2}|100)%', str(src.get('sparse_infill_density'))):
+            config['sparse_infill_density'] = src['sparse_infill_density']
+        if re.fullmatch(r'[1-9]', str(src.get('wall_loops'))):
+            config['wall_loops'] = str(src['wall_loops'])
+    if not project.height_profiles:
+        return
+    active = set().union(*(p['objects'] for p in ps))
+    lines = ['layer_heights_profile_format_version=2']
+    minimum = max(map(float, config['min_layer_height']))
+    maximum = min(map(float, config['max_layer_height']))
+    for key, fields in project.height_profiles.items():
+        if key not in active:
+            continue
+        if float(fields[-2]) > float(config['printable_height']) or any(
+            not minimum <= float(h) <= maximum for h in fields[1::2]
+        ):
+            raise Unsupported("Variable layer heights are outside the U1 profile's range.")
+        if any(p['changes'] and key in p['objects'] for p in ps):
+            raise Unsupported(
+                "Variable heights and scheduled tool changes on the same plate are unsupported."
+            )
+        lines.append(f"object_id={key}|" + ';'.join(fields))
+    if len(lines) > 1:
+        files[HEIGHTS] = ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def _tool_change_file(ps, config, remap, *, split=False):
+    """Rebuild from validated numbers and the edited palette, on the original layer grid."""
+    if not any(p['changes'] for p in ps):
+        return {}
+    first, step = float(config['initial_layer_print_height']), float(config['layer_height'])
+    root = ET.Element('custom_gcodes_per_layer')
+    for p in ps:
+        if not p['changes']:
+            continue
+        node = ET.SubElement(root, 'plate')
+        ET.SubElement(node, 'plate_info', id=str(1 if split else p['number']))
+        last_layer = -1
+        for height, old in p['changes']:
+            index = round((height - first) / step)
+            # Source heights are serialized from single-precision slicer coordinates.
+            if (
+                height > float(config['printable_height'])
+                or index <= last_layer
+                or abs(first + index * step - height) > 0.0001
+            ):
+                raise Unsupported("Tool change heights must fall on distinct printable layers.")
+            last_layer = index
+            slot = remap[old]
+            ET.SubElement(
+                node,
+                'layer',
+                top_z=str(height),
+                type='2',
+                extruder=str(slot),
+                color=config['filament_colour'][slot - 1][:7],
+                extra='',
+                gcode='tool_change',
+            )
+        ET.SubElement(node, 'mode', value='MultiAsSingle')
+    return {LAYERS: tree(root)}
+
+
 def read_project(z):
     """Resolve build instances and compute the logical slots used on each plate."""
     archive_check(z)
@@ -288,6 +649,11 @@ def read_project(z):
     filaments = palette(cfg)
     zroot = xml(z, MODELS)
     main = xml(z, MAIN)
+    # Object and part metadata are reused. Reject executable overrides there too.
+    for entry in zroot.iter('metadata'):
+        key = entry.get('key', '').lower()
+        if key in ('post_process', 'gcode') or key.endswith('_gcode'):
+            raise Unsupported("Remove custom G-code and post-processing overrides before converting.")
     ps = zroot.findall('plate')
     obj = {o.get('id'): o for o in zroot.findall('object')}
     resources = main.find('{*}resources')
@@ -308,6 +674,7 @@ def read_project(z):
     for i in build.findall('{*}item'):
         instances[i.get('objectid')].append(i)
     docpaths = set(z.namelist())
+    changes = read_tool_changes(z)
     external = {}
     result = []
     total = set()
@@ -328,9 +695,15 @@ def read_project(z):
             continue
         ids = {key for key, _ in pairs}
         dependencies, references = geometry_dependencies(ids, res, docpaths)
-        used = set()
+        events = changes.pop(idx, [])
+        used = {slot for _, slot in events}
         for k in ids:
             o = obj[k]
+            if events and any(
+                m.get('key') in ('layer_height', 'initial_layer_print_height')
+                for m in o.iter('metadata')
+            ):
+                raise Unsupported("Tool changes with object-specific layer heights are unsupported.")
             value = metas(o).get('extruder', '1')
             if value == '0':
                 value = '1'
@@ -386,24 +759,32 @@ def read_project(z):
                 'dependencies': dependencies,
                 'mesh_omissions': mesh_omissions,
                 'used': sorted(used),
+                'changes': events,
                 'support': support,
                 'slug': slug,
             }
         )
-    if not result or len(total) != sum(map(len, instances.values())):
+    if changes:
+        raise Unsupported("A tool change refers to a missing or empty plate.")
+    if not result:
         raise Unsupported("Some build objects aren't assigned to a supported plate.")
     if any(x > len(filaments) for p in result for x in p['used']):
         raise Unsupported("A plate references a missing project filament.")
-    return Project(zroot, main, cfg, len(ps), result, filaments)
+    project = Project(zroot, main, cfg, len(ps), result, filaments)
+    project.height_profiles = read_height_profiles(z, instances)
+    omit_off_plate_duplicates(z, project, obj, res, instances, total)
+    return project
 
 
 def inspect(z):
     project = read_project(z)
-    return project.filaments, [{k: p[k] for k in ('number', 'name', 'used')} for p in project.plates]
+    return project.filaments, project.plan()
 
 
 def check_export(z, ps):
     for path in z.namelist():
+        if path == LAYERS:  # Parsed by read_tool_changes; the source XML is never copied.
+            continue
         name = path.lower()
         if name.startswith('metadata/') and ('custom_gcode' in name or 'layer_config_ranges' in name):
             raise Unsupported(
@@ -426,9 +807,7 @@ def keep_resource(name):
 
 def translate(item, dx, dy):
     fields = item.get('transform', '1 0 0 0 1 0 0 0 1 0 0 0').split()
-    nums = list(map(float, fields))
-    if len(nums) != 12 or not all(math.isfinite(v) for v in nums):
-        raise Unsupported("Invalid geometry transform.")
+    nums = transform_values(item)
     fields[9] = format(nums[9] + dx, '.12g')
     fields[10] = format(nums[10] + dy, '.12g')
     item.set('transform', ' '.join(fields))
@@ -520,12 +899,17 @@ def convert(
         for k in ('support_filament', 'support_interface_filament'):
             original_choice = int(cfg.get(k, '0')) if p['support'] else 0
             out_cfg[k] = str(remap[original_choice]) if original_choice else '0'
-        files = {
-            MAIN: paint_in(tree(so), remap)[0],
-            MODELS: tree(mo),
-            SLICE: slice_header,
-            PROJECT: json.dumps(out_cfg, ensure_ascii=False, indent=2).encode(),
-        }
+        files = {}
+        apply_layer_settings(project, [p], out_cfg, files)
+        files.update(_tool_change_file([p], out_cfg, remap, split=True))
+        files.update(
+            {
+                MAIN: paint_in(tree(so), remap)[0],
+                MODELS: tree(mo),
+                SLICE: slice_header,
+                PROJECT: json.dumps(out_cfg, ensure_ascii=False, indent=2).encode(),
+            }
+        )
         for key, stem in [
             ('thumbnail_file', 'plate'),
             ('thumbnail_no_light_file', 'plate_no_light'),
@@ -689,7 +1073,7 @@ def convert_combined(
     original, main, src = project.models, project.main, project.config
     count, ps = project.count, project.plates
     check_export(z, ps)
-    order = combined_order([p['used'] for p in ps], range(1, len(project.filaments) + 1))
+    order = project.combined_order()
     remap = {old: i + 1 for i, old in enumerate(order)}
     size = max(MAX_TOOLS, len(order))
     config = material_config(base, order, colours, profiles, profile_cfg)
@@ -758,12 +1142,17 @@ def convert_combined(
         for m in main.findall('{*}metadata'):
             if m.get('name') == 'Application':
                 m.text = application
-    replacements = {
-        MAIN: paint_in(tree(main), remap)[0],
-        MODELS: tree(original),
-        SLICE: slice_header,
-        PROJECT: json.dumps(config, ensure_ascii=False, indent=2).encode(),
-    }
+    replacements = {}
+    apply_layer_settings(project, ps, config, replacements)
+    replacements.update(_tool_change_file(ps, config, remap))
+    replacements.update(
+        {
+            MAIN: paint_in(tree(main), remap)[0],
+            MODELS: tree(original),
+            SLICE: slice_header,
+            PROJECT: json.dumps(config, ensure_ascii=False, indent=2).encode(),
+        }
+    )
     with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=4) as target:
         for path, data in replacements.items():
             target.writestr(path, data)
@@ -778,4 +1167,4 @@ def convert_combined(
                 or (path.startswith('Metadata/') and path.endswith('.png'))
             ):
                 target.writestr(path, z.read(path))
-    return {p['number']: {remap[s] for s in p['used']} for p in ps}
+    return project.combined_slots()

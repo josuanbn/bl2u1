@@ -1,3 +1,4 @@
+import io
 import tempfile
 import unittest
 import zipfile
@@ -5,6 +6,46 @@ from pathlib import Path
 
 import orca_verify
 import plates
+from test_layers import SCHEDULE
+
+
+class LayerVerificationTests(unittest.TestCase):
+    def test_native_renumbering_and_rounding_preserve_curves_on_the_same_part(self):
+        def signature(key, uuid, step='0.16', last='0.10', schedule=SCHEDULE):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as z:
+                z.writestr(
+                    plates.MAIN,
+                    f'''<model xmlns="{plates.CORE}" xmlns:p="{plates.PROD}">
+                    <resources><object id="{key}" p:UUID="{uuid}"/></resources>
+                    <build><item objectid="{key}"/></build></model>''',
+                )
+                z.writestr(
+                    plates.HEIGHTS,
+                    f'layer_heights_profile_format_version=2\nobject_id={key}|0;0.2;1;{last}',
+                )
+                z.writestr(plates.LAYERS, schedule)
+            with zipfile.ZipFile(data) as z:
+                return orca_verify._layer_signature(
+                    z, {'layer_height': step, 'initial_layer_print_height': '0.20'}
+                )
+
+        original = signature(86, 'a')
+        rounded = SCHEDULE.replace('1.6399999856948853', '1.64')
+        self.assertEqual(original, signature(2, 'a', last='0.1000001', schedule=rounded))
+        self.assertNotEqual(original, signature(86, 'b'))
+        self.assertNotEqual(original, signature(86, 'a', step='0.20'))
+        self.assertNotEqual(original, signature(86, 'a', last='0.12'))
+        self.assertNotEqual(original, signature(86, 'a', schedule=rounded.replace('1.64', '1.80')))
+
+    def test_check_actual_tool_transitions_at_scheduled_heights(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'plate.gcode'
+            path.write_bytes(b'T1\n;AFTER_LAYER_CHANGE\n;1.64\nT0\n;AFTER_LAYER_CHANGE\n;1.8\nT0\n')
+            orca_verify._check_tool_changes(path, [(1.63999998, 1)])
+            for event in [(1.64, 2), (1.80, 1), (1.48, 1)]:
+                with self.subTest(event=event), self.assertRaisesRegex(plates.Unsupported, 'ZIP'):
+                    orca_verify._check_tool_changes(path, [event])
 
 
 class PreviewTests(unittest.TestCase):

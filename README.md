@@ -8,12 +8,12 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
 
 - Converts Bambu Lab/Bambu Studio .3mf files to Snapmaker U1 compatible format
 - Preserves color painting and multi-color assignments
-- Applies the 0.20mm Standard print profile for U1
+- Starts from the U1 0.20 mm Standard profile and retains compatible layer heights for projects with scheduled tool changes or variable heights
 - Remaps filament types to U1 compatible profiles
-- Automatically enables Tree Supports (auto) if the original model has supports enabled
-- Keeps the project palette and checks the four-tool limit on each plate, including assigned parts and painted faces
+- Applies U1 tree support settings when the original project enables supports
+- Checks the four-tool limit per plate, counting assigned parts, painted faces, supports and scheduled tool changes
 - Real-time upload progress bar
-- Exports one editable U1 .3mf by default, preserving the original plate order and names. A ZIP of separate plates and a filament map is optional.
+- Exports an editable U1 .3mf or a ZIP of separate plates with a filament map
 - Simple drag & drop interface
 - No installation required (web-based)
 
@@ -21,10 +21,12 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
 
 1. Upload your Bambu Lab .3mf file
 2. Review each plate's filament list and adjust the U1 materials and colors.
-3. For one editable project, click **Convert and Download**. To get one file per nonempty plate and a filament map, select **Export separate plates as a ZIP instead** before converting.
+3. Click **Convert and Download**. Leave **Export separate plates as a ZIP** checked when recommended. You get one project per nonempty plate and a filament map. With the box unchecked, the converter tries to keep all plates in one project.
 4. Open the result in **Snapmaker Orca**, assign the spools for each plate and slice before printing. The converter discards the original Bambu G-code.
 
 For example, a project can use white, blue, black and gray on the first plate and swap blue for red on the second. Each plate fits the U1's four tools, even though the project has five colors. If a plate needs a fifth filament, edit that plate in the source slicer and upload again.
+
+For the [Enterprise-D profile in issue #6](https://github.com/josuanbn/bl2u1/issues/6), use the ZIP. Snapmaker Orca 2.4.2 dropped colors on plates 3, 4 and 7 in the combined project. All 11 separate projects sliced with the expected colors, including the switches on plates 6, 9 and 11.
 
 ## Self-Hosting
 
@@ -35,7 +37,7 @@ For example, a project can use white, blue, black and gray on the first plate an
 
 ### Optional verification with Snapmaker Orca
 
-The web app runs without a slicer. Some versions of Snapmaker Orca lose colors when a mixed-color plate skips slots in the shared palette. For those layouts, use the ZIP option or configure local verification.
+The web app runs without a slicer. Some versions of Snapmaker Orca lose colors when a mixed-color plate skips slots in the shared palette. For those layouts, the app preselects the ZIP and requires local verification to export a combined project.
 
 On a trusted local installation, set `BL2U1_ORCA` to the slicer executable before starting the app. On macOS, for example, run
 
@@ -43,7 +45,7 @@ On a trusted local installation, set `BL2U1_ORCA` to the slicer executable befor
 export BL2U1_ORCA="/Applications/Snapmaker Orca.app/Contents/MacOS/Snapmaker_Orca"
 ```
 
-This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined exports, the CLI reopens the project and slices mixed-color plates in a temporary directory. It checks filament use and discards the generated G-code. It never sends a print. Missing plate previews may appear blank after export.
+This runs an external application on uploaded files. Leave it unset for untrusted uploads. For combined exports, the CLI reopens the project, checks the layer settings and slices mixed-color plates in a temporary directory. It checks filament use and scheduled tool changes, then discards the generated G-code. It never sends a print. Missing plate previews may appear blank after export.
 
 ### Installation
 
@@ -94,7 +96,9 @@ The converter performs the following transformations:
 4. **Support Detection**: Uses the project's support setting and preserves object-level overrides.
 5. **Logical palette**: Combined exports can reorder filament slots to group colors used together. Separate exports renumber each plate's slots starting at one. Both pad small palettes to four slots.
 
-API clients should send all filament IDs returned by `/analyze` in the `colors` object to `/convert`. The optional `mode` field accepts `combined` (default) or `separate`. A single nonempty plate always returns a 3MF. The response includes the download name and URL.
+The converter rebuilds supported layer switches from their heights and remapped slots. It assigns variable-height profiles to explicit object IDs before splitting. For these projects it also retains compatible wall counts, sparse infill percentages and manual tree supports.
+
+API clients should send all filament IDs returned by `/analyze` in the `colors` object to `/convert`. Each plate's `changes` list contains pairs of height in millimeters and source slot. Pass `recommended_mode` as `mode` to follow the web app's selection. The API accepts `combined` (default) or `separate`. A single nonempty plate always returns a 3MF. Both endpoints report omitted object IDs in `skipped_duplicates`. The conversion response includes the download name and URL.
 
 Run `python -m unittest discover` from the project root to exercise both export modes without a slicer.
 
@@ -105,7 +109,9 @@ Uploaded files are automatically deleted after 8 hours to save disk space.
 ## Limitations
 
 - Up to 16 project slots and 40 plates. Each plate can use up to four slots, including assigned materials, painted faces and supports.
-- Projects need Bambu plate and instance metadata. Nested external components, custom layer commands and layer-range overrides are unsupported.
+- Projects need Bambu plate and instance metadata. The converter reports and omits an unassigned object only when it can verify a matching copy on a plate and the entire duplicate lies outside all declared plates. Other unassigned objects block conversion.
+- Only Bambu `MultiAsSingle` tool changes on distinct printable layers are supported. Other custom layer commands, layer-range overrides, and variable heights on the same plate as scheduled switches are unsupported.
+- Nested external components are unsupported.
 - Check placement in the slicer, especially when moving from a larger print bed.
 - The converted file must be sliced in Snapmaker Orca before printing
 - Some advanced Bambu-specific features may not transfer

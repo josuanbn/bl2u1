@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import plates
+from test_duplicates import fixture as duplicate_fixture
+from test_layers import scheduled_project
 from test_plates import fixture
 
 
@@ -96,6 +98,17 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(len(fs), 6)
             self.assertEqual([p['used'] for p in plan], [[1, 2, 3], [1, 2]])
             self.assertEqual(plan[0]['name'], 'First')
+
+    def test_analyze_reports_omitted_duplicates_and_recommends_zip_for_risky_layouts(self):
+        info = self.analyze(duplicate_fixture()).get_json()
+        self.assertEqual(info['skipped_duplicates'], ['9'])
+        self.assertEqual(info['recommended_mode'], 'combined')
+        with scheduled_project() as source:
+            info = self.analyze(source.fp).get_json()
+        self.assertEqual(info['recommended_mode'], 'separate')
+        self.assertEqual(info['plates'][0]['changes'], [[1.6399999856948853, 6]])
+        self.assertEqual(info['plates'][0]['used'], [1, 2, 3, 6])
+        self.assertEqual(info['skipped_duplicates'], [])
 
     def test_unverifiable_layout_offers_zip_without_publishing_a_partial_file(self):
         request = self.request_for([1, 2, 3, 1, 4, 5])

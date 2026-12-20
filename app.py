@@ -168,12 +168,20 @@ def analyze():
 
     try:
         with zipfile.ZipFile(filepath) as source:
-            filaments, plan = plates.inspect(source)
+            project = plates.read_project(source)
+            expected = project.combined_slots()
+            recommend_zip = len(project.plates) > 1 and orca_verify.needs_verification(expected)
     except PROJECT_ERRORS as error:
         os.remove(filepath)
         return jsonify({'error': f'Cannot analyze this Bambu project: {error}'}), 400
     _session_names[session_id] = safe_name
-    return jsonify({'session_id': session_id, 'filaments': filaments, 'plates': plan})
+    return jsonify(
+        session_id=session_id,
+        filaments=project.filaments,
+        plates=project.plan(),
+        skipped_duplicates=project.skipped_duplicates,
+        recommended_mode='separate' if recommend_zip else 'combined',
+    )
 
 
 @app.route('/convert', methods=['POST'])
@@ -256,6 +264,7 @@ def convert():
         return jsonify(
             {
                 'download_url': f'/download/{output_name}',
+                'skipped_duplicates': project.skipped_duplicates,
                 'download_name': f'{_session_names.get(session_id, "converted")}-U1.{ext}',
             }
         )

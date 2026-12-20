@@ -10,7 +10,20 @@ import time
 import zipfile
 from pathlib import Path
 
-from plates import MODELS, Unsupported, meta_set, metas, settings, tree, xml
+from plates import (
+    HEIGHTS,
+    MAIN,
+    MODELS,
+    PROD,
+    Unsupported,
+    meta_set,
+    metas,
+    read_height_profiles,
+    read_tool_changes,
+    settings,
+    tree,
+    xml,
+)
 
 FALLBACK = "Try the optional ZIP of separate plates instead."
 
@@ -79,11 +92,61 @@ def executable():
     return str(path)
 
 
+def needs_verification(expected):
+    """Some Orca versions collapse paint outside the first N slots on an N-color plate."""
+    return any(len(ids) > 1 and ids != set(range(1, len(ids) + 1)) for ids in expected.values())
+
+
+def _layer_signature(z, cfg):
+    """Compare the same layer settings after Orca renumbers objects and rounds floats."""
+    changes = {
+        n: [(round(height, 4), slot) for height, slot in events]
+        for n, events in read_tool_changes(z).items()
+    }
+    curves = {}
+    if HEIGHTS in z.namelist():
+        main = xml(z, MAIN)
+        ids = dict.fromkeys(item.get('objectid') for item in main.findall('{*}build/{*}item'))
+        resources = {o.get('id'): o for o in main.findall('{*}resources/{*}object')}
+        for key, values in read_height_profiles(z, ids).items():
+            uid = resources[key].get(f'{{{PROD}}}UUID') or key
+            if uid in curves:
+                raise Unsupported("Ambiguous variable layer height assignments. " + FALLBACK)
+            curves[uid] = tuple(round(float(v), 5) for v in values)
+    grid = ()
+    if changes or curves:
+        grid = (float(cfg['initial_layer_print_height']), float(cfg['layer_height']))
+    return changes, curves, grid
+
+
+def _check_tool_changes(gcode, changes):
+    """Require an actual tool transition at each scheduled layer."""
+    if not changes:
+        return
+    pending = {(round(height, 4), slot) for height, slot in changes}
+    height = None
+    active = None
+    with gcode.open('rb') as lines:
+        for line in lines:
+            if line.strip() == b';AFTER_LAYER_CHANGE':
+                match = re.fullmatch(rb';([0-9]+(?:[.][0-9]+)?)', next(lines, b'').strip())
+                height = round(float(match[1]), 4) if match else None
+            elif line.startswith(b'T'):
+                match = re.fullmatch(rb'T(\d+)', line.strip())
+                if match:
+                    slot = int(match[1]) + 1
+                    if slot != active:
+                        pending.discard((height, slot))
+                    active = slot
+    if pending:
+        raise Unsupported("Snapmaker Orca did not retain all layer tool changes. " + FALLBACK)
+
+
 def native_check(src, dest, expected):
     """Normalize the unsliced 3MF and check the actual mixed-colour output."""
     exe = executable()
     if not exe:
-        if any(len(s) > 1 and s != set(range(1, len(s) + 1)) for s in expected.values()):
+        if needs_verification(expected):
             raise Unsupported(
                 "This server needs Snapmaker Orca to verify this project's shared colors. " + FALLBACK
             )
@@ -127,7 +190,7 @@ def native_check(src, dest, expected):
                 if any(x.lower().endswith('.gcode') for x in z.namelist()):
                     raise Unsupported("Unexpected machine instructions in the project export.")
                 cfg = settings(z)
-                return (
+                return _layer_signature(z, cfg), (
                     cfg['printer_settings_id'],
                     cfg['filament_colour'],
                     cfg['filament_settings_id'],
@@ -141,13 +204,20 @@ def native_check(src, dest, expected):
                     ],
                 )
 
-        if structure(input_file) != structure(normalized):
+        layers, layout = structure(input_file)
+        new_layers, new_layout = structure(normalized)
+        if layers != new_layers:
+            raise Unsupported(
+                "Snapmaker Orca changed the layer heights or tool assignments. " + FALLBACK
+            )
+        changes, _, _ = layers
+        if layout != new_layout:
             raise Unsupported(
                 "Snapmaker Orca changed the palette or layout when reopening the project. " + FALLBACK
             )
         failed = []
         for plate, ids in expected.items():
-            if len(ids) < 2:
+            if len(ids) < 2 and plate not in changes:
                 continue
             out = root / f'check-{plate}'
             out.mkdir()
@@ -155,6 +225,7 @@ def native_check(src, dest, expected):
             gcode = out / f'plate_{plate}.gcode'
             used = set()
             if gcode.is_file():
+                _check_tool_changes(gcode, changes.get(plate))
                 # The slicer's final summary lists material consumption by logical slot.
                 with open(gcode, 'rb') as f:
                     f.seek(max(0, gcode.stat().st_size - 1024 * 1024))
