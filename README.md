@@ -24,6 +24,8 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
 3. Click **Convert and Download** for one editable 3MF with the original plate names and filament order. For one project per nonempty plate and a filament map, check **Export separate plates as a ZIP** before converting.
 4. Open the result in **Snapmaker Orca**, assign the spools for each plate and slice before printing. The converter discards the original Bambu G-code.
 
+Downloads keep the original filename and add `-U1` before the extension. For example, `My Kit.3mf` becomes `My Kit-U1.3mf` or `My Kit-U1.zip`. The converter positions each group relative to its plate center, keeping part spacing, orientation and scale when the bed size changes.
+
 For example, a project can use white, blue, black and gray on the first plate and swap blue for red on the second. Each plate fits the U1's four tools, even though the project has five colors. If a plate needs a fifth filament, edit that plate in the source slicer and upload again.
 
 The [Enterprise-D profile in issue #6](https://github.com/josuanbn/bl2u1/issues/6) uses six project colors. All 11 plates sliced with the expected colors in one editable project in Snapmaker Orca 2.4.2. Choose the spools for each plate in the print dialog. For example, plate 3 uses the dark gray and red in project slots 5 and 6.

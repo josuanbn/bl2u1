@@ -11,7 +11,6 @@ from threading import Timer
 
 from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
-from werkzeug.utils import secure_filename as _werkzeug_secure
 
 import orca_verify
 import plates
@@ -39,9 +38,6 @@ except OSError as e:
 
 _SESSION_RE = re.compile(r'^[0-9a-f]{32}$')
 _COLOR_RE = re.compile(r'^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$')
-
-# Maps session_id -> original filename (without .3mf extension)
-_session_names: dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # Filament profiles (loaded once at startup)
@@ -96,11 +92,6 @@ def cleanup_old_files() -> None:
 
 def _schedule_cleanup(interval: int = 3600) -> None:
     cleanup_old_files()
-    # Also purge stale entries from _session_names
-    for name in list(_session_names):
-        path = _safe_path(f'{name}_input.3mf')
-        if path is None or not os.path.exists(path):
-            _session_names.pop(name, None)
     t = Timer(interval, _schedule_cleanup, [interval])
     t.daemon = True  # don't prevent process exit
     t.start()
@@ -113,6 +104,27 @@ def _safe_path(filename: str) -> str | None:
     safe_dir = os.path.realpath(UPLOAD_FOLDER)
     candidate = os.path.realpath(os.path.join(safe_dir, filename))
     return candidate if candidate.startswith(safe_dir + os.sep) else None
+
+
+def _download_stem(filename: str) -> str:
+    """Preserve the display name. Only the session ID is used for storage."""
+    stem = filename.replace('\\', '/').rsplit('/', 1)[-1].rsplit('.', 1)[0]
+    stem = re.sub(r'[\x00-\x1f\x7f-\x9f<>:"|?*\u202a-\u202e\u2066-\u2069]', '_', stem)
+    # Leave room for -U1.3mf or -U1.zip on filesystems with a 255-byte limit.
+    return stem.encode('utf-8')[:248].decode('utf-8', 'ignore').strip(' .') or 'converted'
+
+
+def _download_name(output_name: str) -> str:
+    # Analyze, convert and download may run in three different server processes.
+    path = _safe_path(f'{output_name[:32]}_name.txt')
+    stem = 'converted'
+    if path:
+        try:
+            with open(path, encoding='utf-8') as f:
+                stem = f.read()
+        except FileNotFoundError:
+            pass  # A download created before names were stored alongside uploads.
+    return f'{stem}-U1{os.path.splitext(output_name)[1]}'
 
 
 _schedule_cleanup()
@@ -147,14 +159,11 @@ def analyze():
     if not file.filename.lower().endswith('.3mf'):
         return jsonify({'error': 'Only .3mf files are accepted'}), 400
 
-    # Store the original name (sanitised, without extension) for the download
-    raw_name = file.filename.rsplit('.', 1)[0] if '.' in file.filename else file.filename
-    safe_name = _werkzeug_secure(raw_name) or 'converted'
-
     session_id = uuid.uuid4().hex  # 32 hex chars, full 128-bit entropy
     input_filename = f'{session_id}_input.3mf'
     filepath = _safe_path(input_filename)
-    if filepath is None:
+    name_path = _safe_path(f'{session_id}_name.txt')
+    if filepath is None or name_path is None:
         return jsonify({'error': 'Internal path error'}), 500
 
     file.save(filepath)
@@ -172,7 +181,12 @@ def analyze():
     except PROJECT_ERRORS as error:
         os.remove(filepath)
         return jsonify({'error': f'Cannot analyze this Bambu project: {error}'}), 400
-    _session_names[session_id] = safe_name
+    try:
+        with open(name_path, 'x', encoding='utf-8') as f:
+            f.write(_download_stem(file.filename))
+    except OSError:
+        os.remove(filepath)
+        return jsonify({'error': 'Could not save the project name.'}), 500
     return jsonify(
         session_id=session_id,
         filaments=project.filaments,
@@ -263,7 +277,7 @@ def convert():
             {
                 'download_url': f'/download/{output_name}',
                 'skipped_duplicates': project.skipped_duplicates,
-                'download_name': f'{_session_names.get(session_id, "converted")}-U1.{ext}',
+                'download_name': _download_name(output_name),
             }
         )
     except PROJECT_ERRORS as error:
@@ -281,11 +295,7 @@ def download_file(filename: str):
     filepath = _safe_path(filename)
     if filepath is None or not os.path.exists(filepath):
         return jsonify({'error': 'File not found'}), 404
-    # Use original filename if available
-    session_id = filename[:32]
-    extension = os.path.splitext(filename)[1]
-    download_name = f'{_session_names.get(session_id, "converted")}-U1{extension}'
-    return send_file(filepath, as_attachment=True, download_name=download_name)
+    return send_file(filepath, as_attachment=True, download_name=_download_name(filename))
 
 
 if __name__ == '__main__':

@@ -1074,7 +1074,13 @@ def convert_combined(
     z, dest, base, slice_header, colours, profiles, profile_cfg=None, application=None, *, project=None
 ):
     """Keep the logical palette across plates. Return expected slots for native checks."""
-    project = project or read_project(z)
+    if project is None:
+        project = read_project(z)
+    else:
+        # Translating build items in place would move them again on the next export.
+        # Copy the project and its instance references together, sharing read-only meshes.
+        resources = project.main.find('{*}resources')
+        project = copy.deepcopy(project, {id(resources): resources})
     original, main, src = project.models, project.main, project.config
     count, ps = project.count, project.plates
     check_export(z, ps)

@@ -10,6 +10,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from werkzeug.http import parse_options_header
+
 import orca_verify
 import plates
 from test_duplicates import fixture as duplicate_fixture
@@ -50,16 +52,15 @@ class RouteTests(unittest.TestCase):
         self.folder = Path(folder.name)
         for override in (
             patch.object(self.server, 'UPLOAD_FOLDER', folder.name),
-            patch.object(self.server, '_session_names', {}),
             patch.dict(os.environ, {'BL2U1_ORCA': ''}),
         ):
             override.start()
             self.addCleanup(override.stop)
         self.client = self.server.app.test_client()
 
-    def analyze(self, data):
+    def analyze(self, data, filename='my project.3mf'):
         data.seek(0)
-        return self.client.post('/analyze', data={'file': (data, 'my project.3mf')})
+        return self.client.post('/analyze', data={'file': (data, filename)})
 
     def request_for(self, slots):
         response = self.analyze(project_with_slots(slots))
@@ -70,14 +71,40 @@ class RouteTests(unittest.TestCase):
         colors['1']['type'] = 'ABS'
         return {'session_id': info['session_id'], 'colors': colors}
 
-    def download(self, request, ext):
+    def download(self, request, ext, stem='my project'):
         response = self.client.post('/convert', json=request)
         info = response.get_json()
         self.assertEqual(response.status_code, 200, info)
-        self.assertEqual(info['download_name'], f'my_project-U1.{ext}')
+        self.assertEqual(info['download_name'], f'{stem}-U1.{ext}')
         with self.client.get(info['download_url']) as download:
-            self.assertIn(info['download_name'], download.headers['Content-Disposition'])
+            _, params = parse_options_header(download.headers['Content-Disposition'])
+            self.assertEqual(params['filename'], info['download_name'])
             return zipfile.ZipFile(io.BytesIO(download.data))
+
+    def test_download_names_survive_a_worker_change(self):
+        stem = "PlayBook'd - Four in a Row Mini"
+        info = self.analyze(project_with_slots([1, 2, 3, 1, 4, 5]), stem + '.3mf').get_json()
+        request = {'session_id': info['session_id'], 'colors': {f['id']: f for f in info['filaments']}}
+        with (
+            patch.dict('sys.modules') as modules,
+            patch('os.listdir', return_value=[]),
+            patch('threading.Timer'),
+        ):
+            modules.pop('app')
+            import app as worker
+        with patch.object(worker, 'UPLOAD_FOLDER', str(self.folder)):
+            self.client = worker.app.test_client()
+            self.download(request, '3mf', stem).close()
+            self.download({**request, 'mode': 'separate'}, 'zip', stem).close()
+
+    def test_single_plate_download_preserves_unicode_and_strips_paths(self):
+        stem = 'Café 東京 v2.1'
+        info = self.analyze(duplicate_fixture(), '../folder\\' + stem + '.3MF').get_json()
+        request = {'session_id': info['session_id'], 'colors': {f['id']: f for f in info['filaments']}}
+        self.download(request, '3mf', stem).close()
+        self.assertEqual(self.server._download_stem('../.3mf'), 'converted')
+        self.assertNotIn('\n', self.server._download_stem('bad\r\nheader.3mf'))
+        self.assertLessEqual(len(self.server._download_stem('雪' * 100 + '.3mf').encode()), 248)
 
     def test_split_maps_shared_slots_and_preserves_local_support_override(self):
         request = self.request_for([1, 2, 3, 1, 4, 5])
@@ -127,8 +154,9 @@ class RouteTests(unittest.TestCase):
             response = self.client.post('/convert', json=request)
         self.assertEqual(response.status_code, 400)
         self.assertIn('ZIP', response.get_json()['error'])
-        self.assertEqual(
-            [p.name for p in self.folder.iterdir()], [request['session_id'] + '_input.3mf']
+        self.assertCountEqual(
+            [p.name for p in self.folder.iterdir()],
+            [request['session_id'] + suffix for suffix in ('_input.3mf', '_name.txt')],
         )
 
     def test_one_tool_with_a_tower_blocks_download_despite_a_successful_slicer_summary(self):
@@ -152,8 +180,9 @@ class RouteTests(unittest.TestCase):
             response = self.client.post('/convert', json=request)
         self.assertEqual(response.status_code, 400)
         self.assertRegex(response.get_json()['error'], 'prime tower on plate 2.*ZIP')
-        self.assertEqual(
-            [p.name for p in self.folder.iterdir()], [request['session_id'] + '_input.3mf']
+        self.assertCountEqual(
+            [p.name for p in self.folder.iterdir()],
+            [request['session_id'] + suffix for suffix in ('_input.3mf', '_name.txt')],
         )
         with self.download({**request, 'mode': 'separate'}, 'zip') as bundle:
             self.assertIn('Filament-map.txt', bundle.namelist())

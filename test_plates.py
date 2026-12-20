@@ -51,6 +51,76 @@ def fixture(count):
 
 
 class PlateTests(unittest.TestCase):
+    def test_six_plate_mini_layout_survives_repeated_exports(self):
+        """A1 mini beds are 216 mm apart. U1 beds are 324 mm apart in both axes."""
+        source = io.BytesIO()
+        main = ET.Element('model', xmlns=plates.CORE)
+        resources = ET.SubElement(main, 'resources')
+        build = ET.SubElement(main, 'build')
+        models = ET.Element('config')
+        for i in range(1, 7):
+            ET.SubElement(resources, 'object', id=str(i))
+            ET.SubElement(models, 'object', id=str(i))
+        # Two groups of pieces share their mesh within a plate. Keep their XY spacing,
+        # rotation and Z, as well as the off-centre placement of the first three parts.
+        centres = [(90, 68), (306, 73), (522, 73), (90, -126), (306, -126), (522, -126)]
+        rotation = '0 1 0 -1 0 0 0 0 1'
+        for i, (x, y) in enumerate(centres, 1):
+            plate = ET.SubElement(models, 'plate')
+            plates.meta_set(plate, 'plater_id', i)
+            for j, dx in enumerate([0] if i <= 4 else [-20, 0, 20]):
+                inst = ET.SubElement(plate, 'model_instance')
+                plates.meta_set(inst, 'object_id', i)
+                plates.meta_set(inst, 'instance_id', j)
+                ET.SubElement(build, 'item', objectid=str(i), transform=f'{rotation} {x + dx} {y} 2.7')
+        cfg = {
+            'filament_colour': ['#123456'],
+            'filament_type': ['PLA'],
+            'printable_area': ['0x0', '180x0', '180x180', '0x180'],
+        }
+        with zipfile.ZipFile(source, 'w') as z:
+            z.writestr(plates.PROJECT, json.dumps(cfg))
+            z.writestr(plates.MODELS, plates.tree(models))
+            z.writestr(plates.MAIN, plates.tree(main))
+        dest = dict(cfg, printable_area=['0.5x1', '270.5x1', '270.5x271', '0.5x271'])
+        with zipfile.ZipFile(source) as z:
+            project = plates.read_project(z)
+            args = (b'<config/>', {'1': project.filaments[0]}, {'PLA': 'test'})
+            for attempt in range(2):
+                result = io.BytesIO()
+                plates.convert_combined(z, result, dest, *args, project=project)
+                with self.subTest(attempt=attempt), zipfile.ZipFile(result) as output:
+                    items = plates.xml(output, plates.MAIN).findall('{*}build/{*}item')
+                    self.assertEqual(
+                        [i.get('transform') for i in items],
+                        [
+                            f'{rotation} {x} {y} 2.7'
+                            for x, y in [
+                                (135.5, 114),
+                                (459.5, 119),
+                                (783.5, 119),
+                                (135.5, -188),
+                                (439.5, -188),
+                                (459.5, -188),
+                                (479.5, -188),
+                                (763.5, -188),
+                                (783.5, -188),
+                                (803.5, -188),
+                            ]
+                        ],
+                    )
+            split = io.BytesIO()
+            summary = plates.convert(z, split, dest, dest, *args, project=project)
+            with (
+                zipfile.ZipFile(split) as bundle,
+                zipfile.ZipFile(io.BytesIO(bundle.read(summary[5]['file']))) as last,
+            ):
+                items = plates.xml(last, plates.MAIN).findall('{*}build/{*}item')
+                self.assertEqual(
+                    [i.get('transform') for i in items],
+                    [f'{rotation} {x} 136 2.7' for x in (115.5, 135.5, 155.5)],
+                )
+
     def test_plain_and_split_paint_preserve_topology(self):
         self.assertEqual(plates.parse_paint(b'2C', {5: 1}), ({5}, b'4'))
         self.assertEqual(plates.parse_paint(b'84D', {1: 1, 2: 4}), ({1, 2}, b'1C4D'))
